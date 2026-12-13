@@ -25,14 +25,11 @@ func getOrdersFromQueue() ([]Order, error) {
 	orderQueueName := os.Getenv("ORDER_QUEUE_NAME")
 	if orderQueueName == "" {
 		log.Printf("ORDER_QUEUE_NAME is not set")
-		return nil, errors.New("ORDER_QUEUE_URI is not set")
+		return nil, errors.New("ORDER_QUEUE_NAME is not set")
 	}
 
 	// check if USE_WORKLOAD_IDENTITY_AUTH is set
 	useWorkloadIdentityAuth := os.Getenv("USE_WORKLOAD_IDENTITY_AUTH")
-	if useWorkloadIdentityAuth == "" {
-		useWorkloadIdentityAuth = "false"
-	}
 
 	orderQueueHostName := os.Getenv("AZURE_SERVICEBUS_FULLYQUALIFIEDNAMESPACE")
 	if orderQueueHostName == "" {
@@ -108,7 +105,7 @@ func getOrdersFromQueue() ([]Order, error) {
 
 		// Get queue username from environment variable
 		orderQueueUsername := os.Getenv("ORDER_QUEUE_USERNAME")
-		if orderQueueName == "" {
+		if orderQueueUsername == "" {
 			log.Printf("ORDER_QUEUE_USERNAME is not set")
 			return nil, errors.New("ORDER_QUEUE_USERNAME is not set")
 		}

@@ -37,15 +37,11 @@ func (r *CosmosDBOrderRepo) processSalesEvents() {
 				continue
 			}
 
-			events := buildSalesEvents(order.Order)
+			events := buildSalesEvents(order.Order, order.FulfilledAt)
 
 			if len(events) == 0 {
 				log.Printf("No valid sales items for order %s", order.OrderID)
 				continue
-			}
-
-			for i := range events {
-				events[i].FulfilledAt = order.FulfilledAt
 			}
 
 			if err := publishSalesEvents(events); err != nil {

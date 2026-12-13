@@ -12,7 +12,8 @@ func TestSalesEventCalculation(t *testing.T) {
 		},
 	}
 
-	events := buildSalesEvents(order)
+	const fulfilledAt = "2026-12-12T19:00:00Z"
+	events := buildSalesEvents(order, fulfilledAt)
 
 	if len(events) != 2 {
 		t.Fatalf("Expected 2 events, got %d", len(events))
@@ -21,6 +22,9 @@ func TestSalesEventCalculation(t *testing.T) {
 	var revenue int64
 
 	for _, event := range events {
+		if event.FulfilledAt != fulfilledAt {
+			t.Fatalf("Expected saved fulfillment time %s, got %s", fulfilledAt, event.FulfilledAt)
+		}
 		revenue += int64(event.Quantity) * event.UnitPriceCents
 	}
 
@@ -40,7 +44,7 @@ func TestPendingOrdersExcluded(t *testing.T) {
 		},
 	}
 
-	if len(buildSalesEvents(order)) != 0 {
+	if len(buildSalesEvents(order, "")) != 0 {
 		t.Fatal("Pending orders should not generate sales")
 	}
 

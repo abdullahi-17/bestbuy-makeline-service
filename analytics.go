@@ -3,7 +3,6 @@ package main
 import (
 	"fmt"
 	"math"
-	"time"
 )
 
 type SalesEvent struct {
@@ -16,14 +15,12 @@ type SalesEvent struct {
 	FulfilledAt    string `json:"fulfilledAt"`
 }
 
-func buildSalesEvents(order Order) []SalesEvent {
+func buildSalesEvents(order Order, fulfilledAt string) []SalesEvent {
 	events := make([]SalesEvent, 0)
 
 	if order.Status != Complete {
 		return events
 	}
-
-	fulfilledAt := time.Now().UTC().Format(time.RFC3339)
 
 	for index, item := range order.Items {
 		if item.Quantity <= 0 || item.Price < 0 {

@@ -16,12 +16,10 @@ const (
 )
 
 func main() {
-	var orderService *OrderService
-
 	// Get the database API type
 	apiType := os.Getenv("ORDER_DB_API")
 	switch apiType {
-	case "cosmosdbsql":
+	case AZURE_COSMOS_DB_SQL_API:
 		log.Printf("Using Azure CosmosDB SQL API")
 	default:
 		log.Printf("Using MongoDB API")
