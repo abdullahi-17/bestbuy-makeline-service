@@ -58,9 +58,18 @@ func getOrdersFromQueue() ([]Order, error) {
 		}
 		defer receiver.Close(context.TODO())
 
-		messages, err := receiver.ReceiveMessages(context.TODO(), 10, nil)
+		receiveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+
+		messages, err := receiver.ReceiveMessages(receiveCtx, 10, nil)
 		if err != nil {
-			log.Fatalf("failed to receive messages: %v", err)
+			if errors.Is(err, context.DeadlineExceeded) &&
+				receiveCtx.Err() == context.DeadlineExceeded {
+				log.Println("Queue receive timed out, checking pending orders")
+				return []Order{}, nil
+			}
+
+			return nil, fmt.Errorf("failed to receive messages: %w", err)
 		}
 
 		for _, message := range messages {
