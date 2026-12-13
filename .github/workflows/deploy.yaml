@@ -1,0 +1,90 @@
+name: Build and Deploy to AKS
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-${{ github.repository }}
+  cancel-in-progress: false
+
+env:
+  NAMESPACE: retailops
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Configure image and service names
+        run: |
+          REPO="${GITHUB_REPOSITORY#*/}"
+          SERVICE="${REPO#bestbuy-}"
+          IMAGE="${{ secrets.DOCKER_USERNAME }}/${REPO}:${GITHUB_SHA}"
+
+          echo "SERVICE=$SERVICE" >> "$GITHUB_ENV"
+          echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Login to Docker Hub
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
+        run: |
+          printf '%s' "$DOCKER_PASSWORD" | docker login \
+            --username "$DOCKER_USERNAME" \
+            --password-stdin
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --build-arg APP_VERSION="$GITHUB_SHA" \
+            -t "$IMAGE" .
+
+      - name: Push Docker image
+        run: docker push "$IMAGE"
+
+      - name: Install kubectl
+        uses: azure/setup-kubectl@v4
+        with:
+          version: 'v1.36.0'
+
+      - name: Configure Kubernetes credentials
+        env:
+          KUBE_CONFIG: ${{ secrets.KUBE_CONFIG }}
+        run: |
+          mkdir -p "$HOME/.kube"
+          umask 077
+          printf '%s' "$KUBE_CONFIG" | base64 --decode > "$HOME/.kube/config"
+
+      - name: Deploy to AKS
+        run: |
+          kubectl set image deployment/"$SERVICE" \
+            "$SERVICE=$IMAGE" \
+            --namespace "$NAMESPACE"
+
+      - name: Verify deployment
+        run: |
+          kubectl rollout status deployment/"$SERVICE" \
+            --namespace "$NAMESPACE" \
+            --timeout=300s
+
+          kubectl get deployment "$SERVICE" \
+            --namespace "$NAMESPACE"
+
+      - name: Clean up credentials
+        if: always()
+        run: |
+          rm -f "$HOME/.kube/config"
+          docker logout
