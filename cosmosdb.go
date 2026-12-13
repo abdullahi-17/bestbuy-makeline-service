@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"log"
 	"strings"
+	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
@@ -212,6 +213,13 @@ func (r *CosmosDBOrderRepo) UpdateOrder(order Order) error {
 	}
 
 	patch := azcosmos.PatchOperations{}
+
+	if order.Status == Complete {
+		patch.SetCondition("FROM c WHERE c.status != 2")
+		patch.AppendSet("/analyticsPending", true)
+		patch.AppendSet("/fulfilledAt", time.Now().UTC().Format(time.RFC3339))
+	}
+
 	patch.AppendReplace("/status", order.Status)
 
 	_, err := r.db.PatchItem(context.Background(), pk, existingOrderId, patch, nil)
