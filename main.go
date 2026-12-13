@@ -34,6 +34,15 @@ func main() {
 		os.Exit(1)
 	}
 
+	if repo, ok := orderService.repo.(*CosmosDBOrderRepo); ok {
+		if os.Getenv("EVENTHUB_NAMESPACE") != "" &&
+			os.Getenv("EVENTHUB_NAME") != "" {
+
+			go repo.startAnalyticsWorker()
+			log.Println("Sales analytics worker started")
+		}
+	}
+
 	router := gin.Default()
 	router.Use(cors.Default())
 	router.Use(OrderMiddleware(orderService))
