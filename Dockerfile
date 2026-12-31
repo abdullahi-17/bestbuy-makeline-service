@@ -8,6 +8,8 @@ RUN go build -o main .
 
 FROM alpine:latest AS runner
 
+RUN apk upgrade --no-cache
+
 ARG APP_VERSION=0.1.0
 
 COPY --from=builder /app/main .
