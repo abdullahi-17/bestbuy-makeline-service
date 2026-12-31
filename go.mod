@@ -11,7 +11,7 @@ require (
 	github.com/Azure/go-amqp v1.4.0
 	github.com/gin-contrib/cors v1.7.2
 	github.com/gin-gonic/gin v1.10.0
-	go.mongodb.org/mongo-driver/v2 v2.10.0
+	go.mongodb.org/mongo-driver/v2 v2.11.0
 )
 
 require (
