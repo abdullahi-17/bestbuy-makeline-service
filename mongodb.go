@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"log"
+	"time"
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -100,48 +101,28 @@ func (r *MongoDBOrderRepo) GetOrder(id string) (Order, error) {
 	return order, nil
 }
 
-func (r *MongoDBOrderRepo) InsertOrders(orders []Order) error {
-	ctx := context.TODO()
-
-	var ordersInterface []interface{}
-	for _, o := range orders {
-		ordersInterface = append(ordersInterface, interface{}(o))
+func (r *MongoDBOrderRepo) InsertOrder(o Order) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err := r.db.InsertOne(ctx, bson.M{"_id": o.OrderID, "orderid": o.OrderID, "customerid": o.CustomerID, "items": o.Items, "status": Pending})
+	if mongo.IsDuplicateKeyError(err) {
+		return checkReplay(r, o)
 	}
-
-	if len(ordersInterface) == 0 {
-		log.Printf("No orders to insert into database")
-	} else {
-		// Insert orders
-		insertResult, err := r.db.InsertMany(ctx, ordersInterface)
-		if err != nil {
-			log.Printf("Failed to insert order: %s", err)
-			return err
-		}
-
-		log.Printf("Inserted %v documents into database\n", len(insertResult.InsertedIDs))
-	}
-	return nil
+	return err
 }
 
 func (r *MongoDBOrderRepo) UpdateOrder(order Order) error {
-	var ctx = context.TODO()
-
-	filter := bson.D{{Key: "orderid", Value: bson.D{{Key: "$eq", Value: order.OrderID}}}}
-
-	// Update the order
-	log.Printf("Updating order: %v", order)
-	updateResult, err := r.db.UpdateMany(
-		ctx,
-		filter,
-		bson.D{
-			{Key: "$set", Value: bson.D{{Key: "status", Value: order.Status}}},
-		},
-	)
+	allowed := []Status{Pending}
+	if order.Status == Complete {
+		allowed = append(allowed, Processing)
+	}
+	filter := bson.M{"orderid": order.OrderID, "status": bson.M{"$in": allowed}}
+	result, err := r.db.UpdateOne(context.Background(), filter, bson.M{"$set": bson.M{"status": order.Status}})
 	if err != nil {
-		log.Printf("Failed to update order: %s", err)
 		return err
 	}
-
-	log.Printf("Matched %v documents and updated %v documents.\n", updateResult.MatchedCount, updateResult.ModifiedCount)
+	if result.MatchedCount != 1 {
+		return errTransition
+	}
 	return nil
 }

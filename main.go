@@ -1,10 +1,14 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
 	"net/http"
 	"os"
-	"strconv"
+	"os/signal"
+	"syscall"
+	"time"
 
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
@@ -53,7 +57,29 @@ func main() {
 			"version": os.Getenv("APP_VERSION"),
 		})
 	})
-	router.Run(":3001")
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	startMetrics(ctx)
+	done := make(chan struct{})
+	go func() { defer close(done); consumeOrders(ctx, orderService.repo) }()
+	server := &http.Server{Addr: ":3001", Handler: router, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Printf("HTTP server failed: %v", err)
+			stop()
+		}
+	}()
+	<-ctx.Done()
+	shutdown, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdown); err != nil {
+		log.Print(err)
+	}
+	select {
+	case <-done:
+	case <-shutdown.Done():
+		log.Print("Consumer shutdown timed out")
+	}
 }
 
 // OrderMiddleware is a middleware function that injects the order service into the request context
@@ -64,7 +90,7 @@ func OrderMiddleware(orderService *OrderService) gin.HandlerFunc {
 	}
 }
 
-// Fetches orders from the order queue and stores them in database
+// Queue consumption runs independently of dashboard refreshes.
 func fetchOrders(c *gin.Context) {
 	client, ok := c.MustGet("orderService").(*OrderService)
 	if !ok {
@@ -73,24 +99,7 @@ func fetchOrders(c *gin.Context) {
 		return
 	}
 
-	// Get orders from the queue
-	orders, err := getOrdersFromQueue()
-	if err != nil {
-		log.Printf("Failed to fetch orders from queue: %s", err)
-		c.AbortWithStatus(http.StatusInternalServerError)
-		return
-	}
-
-	// Save orders to database
-	err = client.repo.InsertOrders(orders)
-	if err != nil {
-		log.Printf("Failed to save orders to database: %s", err)
-		c.AbortWithStatus(http.StatusInternalServerError)
-		return
-	}
-
-	// Return the orders to be processed
-	orders, err = client.repo.GetPendingOrders()
+	orders, err := client.repo.GetPendingOrders()
 	if err != nil {
 		log.Printf("Failed to get pending orders from database: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
@@ -109,22 +118,22 @@ func getOrder(c *gin.Context) {
 		return
 	}
 
-	id, err := strconv.Atoi(c.Param("id"))
-	if err != nil {
-		log.Printf("Failed to convert order id to int: %s", err)
+	id := c.Param("id")
+	if !validID.MatchString(id) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-
-	sanitizedOrderId := strconv.FormatInt(int64(id), 10)
-
-	order, err := client.repo.GetOrder(sanitizedOrderId)
+	order, err := client.repo.GetOrder(id)
 	if err != nil {
 		log.Printf("Failed to get order from database: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
 
+	if order.OrderID == "" {
+		c.AbortWithStatus(http.StatusNotFound)
+		return
+	}
 	c.IndentedJSON(http.StatusOK, order)
 }
 
@@ -137,38 +146,23 @@ func updateOrder(c *gin.Context) {
 		return
 	}
 
-	// unmarsal the order from the request body
 	var order Order
-	if err := c.BindJSON(&order); err != nil {
-		log.Printf("Failed to unmarshal order: %s", err)
-		c.AbortWithStatus(http.StatusInternalServerError)
-		return
-	}
-
-	id, err := strconv.Atoi(order.OrderID)
-	if err != nil {
-		log.Printf("Failed to convert order id to int: %s", err)
+	if c.ShouldBindJSON(&order) != nil || !validID.MatchString(order.OrderID) || (order.Status != Complete && order.Status != Processing) {
 		c.AbortWithStatus(http.StatusBadRequest)
 		return
 	}
-
-	sanitizedOrderId := strconv.FormatInt(int64(id), 10)
-
-	sanitizedOrder := Order{
-		OrderID:    sanitizedOrderId,
-		CustomerID: order.CustomerID,
-		Items:      order.Items,
-		Status:     order.Status,
+	err := client.repo.UpdateOrder(order)
+	if errors.Is(err, errTransition) {
+		c.AbortWithStatus(http.StatusConflict)
+		return
 	}
-
-	err = client.repo.UpdateOrder(sanitizedOrder)
 	if err != nil {
 		log.Printf("Failed to update order status: %s", err)
 		c.AbortWithStatus(http.StatusInternalServerError)
 		return
 	}
 
-	c.SetAccepted("202")
+	c.Status(http.StatusAccepted)
 }
 
 // Gets an environment variable or exits if it is not set

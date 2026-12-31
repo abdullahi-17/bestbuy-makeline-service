@@ -5,10 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
-	"math/rand"
 	"os"
-	"strconv"
+	"regexp"
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
@@ -16,190 +14,165 @@ import (
 	"github.com/Azure/go-amqp"
 )
 
-func getOrdersFromQueue() ([]Order, error) {
-	ctx := context.Background()
+var validID = regexp.MustCompile(`^[0-9]{1,30}$`)
+var errInvalid = errors.New("invalid or conflicting order")
+var errTransition = errors.New("order missing or status already changed")
 
-	var orders []Order
-
-	// Get queue name from environment variable
-	orderQueueName := os.Getenv("ORDER_QUEUE_NAME")
-	if orderQueueName == "" {
-		log.Printf("ORDER_QUEUE_NAME is not set")
-		return nil, errors.New("ORDER_QUEUE_NAME is not set")
+func decodeOrder(data []byte) (Order, error) {
+	// Service Bus may encode the JSON body as a string.
+	var inner string
+	if json.Unmarshal(data, &inner) == nil {
+		data = []byte(inner)
 	}
-
-	// check if USE_WORKLOAD_IDENTITY_AUTH is set
-	useWorkloadIdentityAuth := os.Getenv("USE_WORKLOAD_IDENTITY_AUTH")
-
-	orderQueueHostName := os.Getenv("AZURE_SERVICEBUS_FULLYQUALIFIEDNAMESPACE")
-	if orderQueueHostName == "" {
-		orderQueueHostName = os.Getenv("ORDER_QUEUE_HOSTNAME")
+	var o Order
+	if json.Unmarshal(data, &o) != nil || !validID.MatchString(o.OrderID) || o.CustomerID == "" || o.Status != Pending || len(o.Items) == 0 || len(o.Items) > 100 {
+		return Order{}, errInvalid
 	}
-
-	if orderQueueHostName != "" && useWorkloadIdentityAuth == "true" {
-		cred, err := azidentity.NewDefaultAzureCredential(nil)
-		if err != nil {
-			log.Fatalf("failed to obtain a workload identity credential: %v", err)
-		}
-
-		client, err := azservicebus.NewClient(orderQueueHostName, cred, nil)
-		if err != nil {
-			log.Fatalf("failed to obtain a service bus client with workload identity credential: %v", err)
-		} else {
-			fmt.Println("successfully created a service bus client with workload identity credentials")
-		}
-
-		receiver, err := client.NewReceiverForQueue(orderQueueName, nil)
-		if err != nil {
-			log.Fatalf("failed to create receiver: %v", err)
-		}
-		defer receiver.Close(context.TODO())
-
-		receiveCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-
-		messages, err := receiver.ReceiveMessages(receiveCtx, 10, nil)
-		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) &&
-				receiveCtx.Err() == context.DeadlineExceeded {
-				log.Println("Queue receive timed out, checking pending orders")
-				return []Order{}, nil
-			}
-
-			return nil, fmt.Errorf("failed to receive messages: %w", err)
-		}
-
-		for _, message := range messages {
-			log.Printf("message received: %s\n", string(message.Body))
-
-			// First, unmarshal the JSON data into a string
-			var jsonStr string
-			err = json.Unmarshal(message.Body, &jsonStr)
-			if err != nil {
-				log.Printf("failed to deserialize message: %s", err)
-				return nil, err
-			}
-
-			// Then, unmarshal the string into an Order
-			order, err := unmarshalOrderFromQueue([]byte(jsonStr))
-			if err != nil {
-				log.Printf("failed to unmarshal message: %v", err)
-				return nil, err
-			}
-
-			// Add order to []order slice
-			orders = append(orders, order)
-
-			err = receiver.CompleteMessage(context.TODO(), message, nil)
-			if err != nil {
-				log.Fatalf("failed to complete message: %v", err)
-			}
-		}
-	} else {
-		// Get order queue connection string from environment variable
-		orderQueueUri := os.Getenv("ORDER_QUEUE_URI")
-		if orderQueueUri == "" {
-			log.Printf("ORDER_QUEUE_URI is not set")
-			return nil, errors.New("ORDER_QUEUE_URI is not set")
-		}
-
-		// Get queue username from environment variable
-		orderQueueUsername := os.Getenv("ORDER_QUEUE_USERNAME")
-		if orderQueueUsername == "" {
-			log.Printf("ORDER_QUEUE_USERNAME is not set")
-			return nil, errors.New("ORDER_QUEUE_USERNAME is not set")
-		}
-
-		// Get queue password from environment variable
-		orderQueuePassword := os.Getenv("ORDER_QUEUE_PASSWORD")
-		if orderQueuePassword == "" {
-			log.Printf("ORDER_QUEUE_PASSWORD is not set")
-			return nil, errors.New("ORDER_QUEUE_PASSWORD is not set")
-		}
-
-		// Connect to order queue
-		conn, err := amqp.Dial(ctx, orderQueueUri, &amqp.ConnOptions{
-			SASLType: amqp.SASLTypePlain(orderQueueUsername, orderQueuePassword),
-		})
-		if err != nil {
-			log.Printf("%s: %s", "failed to connect to order queue", err)
-			return nil, err
-		}
-		defer conn.Close()
-
-		session, err := conn.NewSession(ctx, nil)
-		if err != nil {
-			log.Printf("unable to create a new session")
-		}
-
-		{
-			// create a receiver
-			receiver, err := session.NewReceiver(ctx, orderQueueName, nil)
-			if err != nil {
-				log.Printf("creating receiver link: %s", err)
-				return nil, err
-			}
-			defer func() {
-				ctx, cancel := context.WithTimeout(ctx, 1*time.Second)
-				receiver.Close(ctx)
-				cancel()
-			}()
-
-			for {
-				log.Printf("getting orders")
-
-				ctx, cancel := context.WithTimeout(ctx, 1*time.Second)
-				defer cancel()
-
-				// receive next message
-				msg, err := receiver.Receive(ctx, nil)
-				if err != nil {
-					if err.Error() == "context deadline exceeded" {
-						log.Printf("no more orders for you: %v", err.Error())
-						break
-					} else {
-						return nil, err
-					}
-				}
-
-				messageBody := string(msg.GetData())
-				log.Printf("message received: %s\n", messageBody)
-
-				order, err := unmarshalOrderFromQueue(msg.GetData())
-				if err != nil {
-					log.Printf("failed to unmarshal message: %s", err)
-					return nil, err
-				}
-
-				// Add order to []order slice
-				orders = append(orders, order)
-
-				// accept message
-				if err = receiver.AcceptMessage(context.TODO(), msg); err != nil {
-					log.Printf("failure accepting message: %s", err)
-					// remove the order from the slice so that we pick it up on the next run
-					orders = orders[:len(orders)-1]
-				}
-			}
+	for _, line := range o.Items {
+		if line.Product < 1 || line.Quantity < 1 || line.Quantity > 100 || line.Price <= 0 {
+			return Order{}, errInvalid
 		}
 	}
-	return orders, nil
+	return o, nil
 }
 
-func unmarshalOrderFromQueue(data []byte) (Order, error) {
-	var order Order
-
-	err := json.Unmarshal(data, &order)
-	if err != nil {
-		log.Printf("failed to unmarshal order: %v\n", err)
-		return Order{}, err
+func processDelivery(data []byte, parent any, store func(Order) error, accept, quarantine func() error) error {
+	started := time.Now()
+	span := deliverySpan(parent)
+	finish := func(outcome string, err error) error {
+		deliveryCounts[outcome].Add(1)
+		span.Info("Delivery finished", "event", "delivery", "outcome", outcome,
+			"duration_ms", float64(time.Since(started).Microseconds())/1000)
+		return err
 	}
+	o, err := decodeOrder(data)
+	if err == nil {
+		err = store(o)
+	}
+	if errors.Is(err, errInvalid) {
+		if err := quarantine(); err != nil {
+			return finish("quarantine_failed", err)
+		}
+		return finish("quarantined", nil)
+	}
+	// Leave failed writes unsettled so the broker can redeliver.
+	if err != nil {
+		return finish("store_failed", err)
+	}
+	if err := accept(); err != nil {
+		return finish("ack_failed", err)
+	}
+	return finish("accepted", nil)
+}
 
-	// add orderkey to order
-	order.OrderID = strconv.Itoa(rand.Intn(100000))
+func consumeOrders(ctx context.Context, repo OrderRepo) {
+	delay := time.Second
+	for ctx.Err() == nil {
+		started := time.Now()
+		err := receiveOrders(ctx, repo)
+		if ctx.Err() != nil {
+			return
+		}
+		if time.Since(started) > time.Minute {
+			delay = time.Second
+		}
+		reconnects.Add(1)
+		deliveryLog.Warn("Queue consumer retry", "service", "makeline-service", "event", "reconnect", "error_type", fmt.Sprintf("%T", err), "delay_ms", delay.Milliseconds())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		delay = min(delay*2, 30*time.Second)
+	}
+}
 
-	// set the status to pending
-	order.Status = Pending
-
-	return order, nil
+func receiveOrders(ctx context.Context, repo OrderRepo) error {
+	name := os.Getenv("ORDER_QUEUE_NAME")
+	if name == "" {
+		return errors.New("ORDER_QUEUE_NAME is not set")
+	}
+	if os.Getenv("USE_WORKLOAD_IDENTITY_AUTH") == "true" {
+		host := os.Getenv("AZURE_SERVICEBUS_FULLYQUALIFIEDNAMESPACE")
+		if host == "" {
+			host = os.Getenv("ORDER_QUEUE_HOSTNAME")
+		}
+		if host == "" {
+			return errors.New("missing Service Bus host")
+		}
+		cred, err := azidentity.NewDefaultAzureCredential(nil)
+		if err != nil {
+			return err
+		}
+		client, err := azservicebus.NewClient(host, cred, nil)
+		if err != nil {
+			return err
+		}
+		defer client.Close(context.Background())
+		receiver, err := client.NewReceiverForQueue(name, nil)
+		if err != nil {
+			return err
+		}
+		defer receiver.Close(context.Background())
+		for {
+			messages, err := receiver.ReceiveMessages(ctx, 1, nil)
+			if err != nil {
+				return err
+			}
+			for _, m := range messages {
+				err = processDelivery(m.Body, m.ApplicationProperties["traceparent"], repo.InsertOrder,
+					func() error { return receiver.CompleteMessage(ctx, m, nil) },
+					func() error { return receiver.DeadLetterMessage(ctx, m, nil) })
+				if err != nil {
+					return err
+				}
+			}
+		}
+	}
+	for _, key := range []string{"ORDER_QUEUE_URI", "ORDER_QUEUE_USERNAME", "ORDER_QUEUE_PASSWORD"} {
+		if os.Getenv(key) == "" {
+			return fmt.Errorf("%s is not set", key)
+		}
+	}
+	conn, err := amqp.Dial(ctx, os.Getenv("ORDER_QUEUE_URI"), &amqp.ConnOptions{
+		SASLType: amqp.SASLTypePlain(os.Getenv("ORDER_QUEUE_USERNAME"), os.Getenv("ORDER_QUEUE_PASSWORD")),
+	})
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	session, err := conn.NewSession(ctx, nil)
+	if err != nil {
+		return err
+	}
+	receiver, err := session.NewReceiver(ctx, name, &amqp.ReceiverOptions{Credit: 1})
+	if err != nil {
+		return err
+	}
+	for {
+		m, err := receiver.Receive(ctx, nil)
+		if err != nil {
+			return err
+		}
+		accept := func() error { return receiver.AcceptMessage(ctx, m) }
+		err = processDelivery(m.GetData(), m.ApplicationProperties["traceparent"], repo.InsertOrder, accept, func() error {
+			// Confirm the quarantine copy before removing the original delivery.
+			timeout, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			sender, err := session.NewSender(timeout, name+".dead", nil)
+			if err != nil {
+				return err
+			}
+			defer sender.Close(timeout)
+			copy := amqp.NewMessage(m.GetData())
+			copy.Header = &amqp.MessageHeader{Durable: true}
+			if err = sender.Send(timeout, copy, nil); err != nil {
+				return err
+			}
+			return accept()
+		})
+		if err != nil {
+			return err
+		}
+	}
 }

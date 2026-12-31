@@ -22,6 +22,7 @@ services:
       - "RABBITMQ_DEFAULT_PASS=password"
     ports:
       - 15672:15672
+      - "127.0.0.1:15692:15692"
       - 5672:5672
     healthcheck:
       test: ["CMD", "rabbitmqctl", "status"]

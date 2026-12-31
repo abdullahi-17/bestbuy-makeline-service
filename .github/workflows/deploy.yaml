@@ -1,10 +1,13 @@
-name: Build and Deploy to AKS
+name: Publish and deploy to AKS
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: Publish the image and update AKS
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
@@ -13,28 +16,45 @@ concurrency:
   group: deploy-${{ github.repository }}
   cancel-in-progress: false
 
-env:
-  NAMESPACE: retailops
-
 jobs:
+  verify:
+    if: github.ref == 'refs/heads/main' && inputs.confirm_deploy && vars.ENABLE_AKS_DEPLOY == 'true'
+    uses: ./.github/workflows/ci.yaml
+
   build-and-deploy:
+    needs: verify
+    if: needs.verify.result == 'success' && github.ref == 'refs/heads/main' && inputs.confirm_deploy && vars.ENABLE_AKS_DEPLOY == 'true'
+    env:
+      NAMESPACE: retailops
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
       - name: Checkout source code
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
 
       - name: Configure image and service names
+        env:
+          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
         run: |
           REPO="${GITHUB_REPOSITORY#*/}"
           SERVICE="${REPO#bestbuy-}"
-          IMAGE="${{ secrets.DOCKER_USERNAME }}/${REPO}:${GITHUB_SHA}"
+          IMAGE="${DOCKER_USERNAME}/${REPO}:${GITHUB_SHA}"
 
           echo "SERVICE=$SERVICE" >> "$GITHUB_ENV"
           echo "IMAGE=$IMAGE" >> "$GITHUB_ENV"
+
+      - name: Build Docker image
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --build-arg APP_VERSION="$GITHUB_SHA" \
+            -t "$IMAGE" .
+
+      - name: Scan the release image before registry login
+        run: bash .github/scripts/scan.sh image "$IMAGE"
 
       - name: Login to Docker Hub
         env:
@@ -45,18 +65,11 @@ jobs:
             --username "$DOCKER_USERNAME" \
             --password-stdin
 
-      - name: Build Docker image
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            --build-arg APP_VERSION="$GITHUB_SHA" \
-            -t "$IMAGE" .
-
       - name: Push Docker image
         run: docker push "$IMAGE"
 
       - name: Install kubectl
-        uses: azure/setup-kubectl@v4
+        uses: azure/setup-kubectl@776406bce94f63e41d621b960d78ee25c8b76ede # v4
         with:
           version: 'v1.36.0'
 

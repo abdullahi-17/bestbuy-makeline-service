@@ -3,13 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
-	"strings"
 	"time"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azidentity"
 	"github.com/Azure/azure-sdk-for-go/sdk/data/azcosmos"
-	"github.com/gofrs/uuid"
 )
 
 type PartitionKey struct {
@@ -133,55 +133,21 @@ func (r *CosmosDBOrderRepo) GetOrder(id string) (Order, error) {
 	return Order{}, nil
 }
 
-func (r *CosmosDBOrderRepo) InsertOrders(orders []Order) error {
-	var counter = 0
-
-	for _, o := range orders {
-		pk := azcosmos.NewPartitionKeyString(r.partitionKey.Value)
-
-		marshalledOrder, err := json.Marshal(o)
-		if err != nil {
-			log.Printf("failed to marshal order: %v\n", err)
-			return err
-		}
-
-		var order map[string]interface{}
-		err = json.Unmarshal(marshalledOrder, &order)
-		if err != nil {
-			log.Printf("failed to unmarshal order: %v\n", err)
-			return err
-		}
-
-		// add id with value of uuid.NewV4() to marhsalled order
-		uuidWithHyphen, err := uuid.NewV4()
-		if err != nil {
-			log.Printf("failed to generate uuid: %v\n", err)
-			return err
-		}
-		uuid := strings.Replace(uuidWithHyphen.String(), "-", "", -1)
-		order["id"] = uuid
-
-		order[r.partitionKey.Key] = r.partitionKey.Value
-
-		marshalledOrder, err = json.Marshal(order)
-		if err != nil {
-			log.Printf("failed to marshal order: %v\n", err)
-			return err
-		}
-
-		_, err = r.db.CreateItem(context.Background(), pk, marshalledOrder, nil)
-		if err != nil {
-			log.Printf("failed to create item: %v\n", err)
-			return err
-		}
-
-		// increment counter for each order inserted
-		counter++
+func (r *CosmosDBOrderRepo) InsertOrder(o Order) error {
+	pk := azcosmos.NewPartitionKeyString(r.partitionKey.Value)
+	doc := map[string]any{"id": o.OrderID, "orderId": o.OrderID, "customerId": o.CustomerID, "items": o.Items, "status": Pending, r.partitionKey.Key: r.partitionKey.Value}
+	body, err := json.Marshal(doc)
+	if err != nil {
+		return err
 	}
-
-	log.Printf("Inserted %v documents into database\n", counter)
-
-	return nil
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	_, err = r.db.CreateItem(ctx, pk, body, nil)
+	var response *azcore.ResponseError
+	if errors.As(err, &response) && response.StatusCode == 409 {
+		return checkReplay(r, o)
+	}
+	return err
 }
 
 func (r *CosmosDBOrderRepo) UpdateOrder(order Order) error {
@@ -197,7 +163,7 @@ func (r *CosmosDBOrderRepo) UpdateOrder(order Order) error {
 	for queryPager.More() {
 		queryResponse, err := queryPager.NextPage(context.Background())
 		if err != nil {
-			break
+			return err
 		}
 
 		for _, item := range queryResponse.Items {
@@ -207,15 +173,19 @@ func (r *CosmosDBOrderRepo) UpdateOrder(order Order) error {
 				log.Printf("failed to deserialize order: %v\n", err)
 				return err
 			}
-			existingOrderId = order["id"].(string)
+			existingOrderId, _ = order["id"].(string)
 			break
 		}
 	}
 
+	if existingOrderId == "" {
+		return errTransition
+	}
 	patch := azcosmos.PatchOperations{}
+	patch.SetCondition("FROM c WHERE c.status = 0")
 
 	if order.Status == Complete {
-		patch.SetCondition("FROM c WHERE c.status != 2")
+		patch.SetCondition("FROM c WHERE c.status IN (0, 1)")
 		patch.AppendSet("/analyticsPending", true)
 		patch.AppendSet("/fulfilledAt", time.Now().UTC().Format(time.RFC3339))
 	}
@@ -224,7 +194,10 @@ func (r *CosmosDBOrderRepo) UpdateOrder(order Order) error {
 
 	_, err := r.db.PatchItem(context.Background(), pk, existingOrderId, patch, nil)
 	if err != nil {
-		log.Printf("failed to replace item: %v\n", err)
+		var response *azcore.ResponseError
+		if errors.As(err, &response) && response.StatusCode == 412 {
+			return errTransition
+		}
 		return err
 	}
 

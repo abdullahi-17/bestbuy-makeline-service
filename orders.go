@@ -1,5 +1,7 @@
 package main
 
+import "slices"
+
 type Order struct {
 	OrderID    string `json:"orderId"`
 	CustomerID string `json:"customerId"`
@@ -24,7 +26,7 @@ type Item struct {
 type OrderRepo interface {
 	GetPendingOrders() ([]Order, error)
 	GetOrder(id string) (Order, error)
-	InsertOrders(orders []Order) error
+	InsertOrder(order Order) error
 	UpdateOrder(order Order) error
 }
 
@@ -34,4 +36,19 @@ type OrderService struct {
 
 func NewOrderService(repo OrderRepo) *OrderService {
 	return &OrderService{repo}
+}
+
+// A replay must match the original purchase even if fulfillment has advanced.
+func checkReplay(repo OrderRepo, incoming Order) error {
+	saved, err := repo.GetOrder(incoming.OrderID)
+	if err != nil {
+		return err
+	}
+	if saved.OrderID == "" {
+		return errTransition
+	}
+	if saved.CustomerID != incoming.CustomerID || !slices.Equal(saved.Items, incoming.Items) {
+		return errInvalid
+	}
+	return nil
 }

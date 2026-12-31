@@ -3,3 +3,10 @@
 !.env.example
 .git
 makeline-service
+.github
+**/.npmrc
+**/*.pem
+**/*.key
+**/kubeconfig
+**/.env
+**/.env.*
